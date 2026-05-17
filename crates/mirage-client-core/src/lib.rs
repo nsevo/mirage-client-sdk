@@ -1,0 +1,80 @@
+//! Core Mirage client primitives.
+//!
+//! This crate owns protocol configuration, shared-secret authentication, and
+//! the HTTP/3 CONNECT tunnel. Platform and UI layers should depend on this
+//! crate instead of reimplementing protocol details.
+
+mod auth;
+mod config;
+mod manager;
+mod secret;
+mod tunnel;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+
+pub use auth::make_bearer;
+pub use config::{ClientConfig, ClientConfigError, RemoteConfig};
+pub use manager::{ClientManager, ClientManagerError, ClientStatus, NodeTestResult};
+pub use secret::{Secret, SecretError};
+pub use tunnel::{H3Stream, Tunnel};
+
+/// Application Layer Protocol Negotiation identifier used on the wire.
+pub const ALPN: &[u8] = b"h3";
+
+/// Default amount of time to wait for QUIC resources to drain during shutdown.
+pub const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
+/// A reusable SDK handle around one Mirage tunnel.
+#[derive(Clone)]
+pub struct MirageClient {
+    tunnel: Arc<Tunnel>,
+    server_address: String,
+    server_name: String,
+}
+
+impl MirageClient {
+    /// Build a client handle from validated configuration.
+    pub fn new(config: &ClientConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            tunnel: Arc::new(Tunnel::new(config)?),
+            server_address: config.server.address.clone(),
+            server_name: config.server.server_name.clone(),
+        })
+    }
+
+    /// Establish the underlying HTTP/3 connection before the first proxy flow.
+    pub async fn warmup(&self) -> Result<()> {
+        self.tunnel.warmup().await
+    }
+
+    /// Open a tunneled stream to `host:port`.
+    pub async fn open(&self, target: &str) -> Result<H3Stream> {
+        self.tunnel.open(target).await
+    }
+
+    /// Return the shared tunnel handle for integration crates.
+    pub fn tunnel(&self) -> Arc<Tunnel> {
+        self.tunnel.clone()
+    }
+
+    /// Current remote server address.
+    pub fn server_address(&self) -> &str {
+        &self.server_address
+    }
+
+    /// Current SNI and certificate hostname.
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    /// Close the underlying QUIC endpoint and wait briefly for idle state.
+    pub async fn shutdown(&self, drain: Duration) {
+        let endpoint = self.tunnel.endpoint();
+        endpoint.close(0u32.into(), b"shutdown");
+        let _ = tokio::time::timeout(drain, endpoint.wait_idle()).await;
+    }
+}
