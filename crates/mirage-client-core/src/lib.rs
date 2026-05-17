@@ -24,6 +24,9 @@ pub use tunnel::{H3Stream, Tunnel};
 /// Application Layer Protocol Negotiation identifier used on the wire.
 pub const ALPN: &[u8] = b"h3";
 
+/// Mirage client protocol version spoken by this SDK.
+pub const PROTOCOL_VERSION: u16 = 1;
+
 /// Default amount of time to wait for QUIC resources to drain during shutdown.
 pub const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 

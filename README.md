@@ -24,6 +24,11 @@ The SDK manages the active node lifecycle through `ClientManager`. UI layers own
 node lists, subscriptions, groups, sorting, and persistence. See
 `docs/node-management.md`.
 
+## Protocol Version
+
+The SDK exposes `PROTOCOL_VERSION` from `mirage-client-core` for application
+compatibility checks. It is not sent as a standalone tunnel header.
+
 ## Build
 
 ```bash
