@@ -24,6 +24,9 @@ The SDK manages the active node lifecycle through `ClientManager`. UI layers own
 node lists, subscriptions, groups, sorting, and persistence. See
 `docs/node-management.md`.
 
+UI clients can call `ClientManager::subscribe_status` to receive status changes
+and use `ClientManagerError::kind` for stable error categories.
+
 ## Protocol Version
 
 The SDK exposes `PROTOCOL_VERSION` from `mirage-client-core` for application
@@ -41,4 +44,22 @@ cargo build --all-targets --all-features
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features
+```
+
+## Compatibility Test
+
+An optional integration test can warm up an existing Mirage endpoint. It is
+skipped unless all required variables are set:
+
+```bash
+MIRAGE_TEST_ADDRESS=example.com:443 \
+MIRAGE_TEST_SERVER_NAME=example.com \
+MIRAGE_TEST_SECRET=base64-secret \
+cargo test -p mirage-client-core --test compat
+```
+
+## Benchmarks
+
+```bash
+cargo bench -p mirage-client-core
 ```

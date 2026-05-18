@@ -25,5 +25,12 @@ tracing.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "core"
+harness = false
+
 [lints]
 workspace = true

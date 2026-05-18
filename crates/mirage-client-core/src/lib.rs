@@ -6,6 +6,7 @@
 
 mod auth;
 mod config;
+mod error;
 mod manager;
 mod secret;
 mod tunnel;
@@ -13,10 +14,9 @@ mod tunnel;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-
 pub use auth::make_bearer;
 pub use config::{ClientConfig, ClientConfigError, RemoteConfig};
+pub use error::{ClientError, ClientErrorKind};
 pub use manager::{ClientManager, ClientManagerError, ClientStatus, NodeTestResult};
 pub use secret::{Secret, SecretError};
 pub use tunnel::{H3Stream, Tunnel};
@@ -40,23 +40,26 @@ pub struct MirageClient {
 
 impl MirageClient {
     /// Build a client handle from validated configuration.
-    pub fn new(config: &ClientConfig) -> Result<Self> {
+    pub fn new(config: &ClientConfig) -> Result<Self, ClientError> {
         config.validate()?;
         Ok(Self {
-            tunnel: Arc::new(Tunnel::new(config)?),
+            tunnel: Arc::new(Tunnel::new(config).map_err(ClientError::Transport)?),
             server_address: config.server.address.clone(),
             server_name: config.server.server_name.clone(),
         })
     }
 
     /// Establish the underlying HTTP/3 connection before the first proxy flow.
-    pub async fn warmup(&self) -> Result<()> {
-        self.tunnel.warmup().await
+    pub async fn warmup(&self) -> Result<(), ClientError> {
+        self.tunnel.warmup().await.map_err(ClientError::Transport)
     }
 
     /// Open a tunneled stream to `host:port`.
-    pub async fn open(&self, target: &str) -> Result<H3Stream> {
-        self.tunnel.open(target).await
+    pub async fn open(&self, target: &str) -> Result<H3Stream, ClientError> {
+        self.tunnel
+            .open(target)
+            .await
+            .map_err(ClientError::Transport)
     }
 
     /// Return the shared tunnel handle for integration crates.

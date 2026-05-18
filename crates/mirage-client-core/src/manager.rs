@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
-use crate::{ClientConfig, H3Stream, MirageClient, DEFAULT_SHUTDOWN_DRAIN};
+use crate::{
+    ClientConfig, ClientError, ClientErrorKind, H3Stream, MirageClient, DEFAULT_SHUTDOWN_DRAIN,
+};
 
 /// Current manager state exposed to UI and platform layers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,6 +19,24 @@ pub enum ClientStatus {
         server_address: String,
         /// SNI and certificate hostname.
         server_name: String,
+    },
+    /// The selected node is being warmed up.
+    Connecting {
+        /// Remote `host:port`.
+        server_address: String,
+        /// SNI and certificate hostname.
+        server_name: String,
+    },
+    /// The last connection attempt failed.
+    Failed {
+        /// Remote `host:port`.
+        server_address: String,
+        /// SNI and certificate hostname.
+        server_name: String,
+        /// Stable error category.
+        kind: ClientErrorKind,
+        /// Human-readable error text for logs and UI details.
+        message: String,
     },
 }
 
@@ -38,22 +58,38 @@ pub enum ClientManagerError {
     AlreadyRunning,
     /// The underlying client operation failed.
     #[error(transparent)]
-    Client(#[from] anyhow::Error),
+    Client(#[from] ClientError),
+}
+
+impl ClientManagerError {
+    /// Return a stable category for UI decision-making.
+    pub fn kind(&self) -> ClientErrorKind {
+        match self {
+            Self::NoActiveNode => ClientErrorKind::NoActiveNode,
+            Self::AlreadyRunning => ClientErrorKind::AlreadyRunning,
+            Self::Client(err) => err.kind(),
+        }
+    }
 }
 
 /// Thread-safe manager for the currently selected Mirage node.
 ///
 /// UI layers should own node lists and subscriptions. This manager only owns
 /// the currently active node and provides lifecycle operations around it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ClientManager {
     current: Arc<RwLock<Option<MirageClient>>>,
+    status_tx: watch::Sender<ClientStatus>,
 }
 
 impl ClientManager {
     /// Create an empty manager with no active node.
     pub fn new() -> Self {
-        Self::default()
+        let (status_tx, _) = watch::channel(ClientStatus::Stopped);
+        Self {
+            current: Arc::new(RwLock::new(None)),
+            status_tx,
+        }
     }
 
     /// Start a node lazily. The first proxy flow will dial if warmup is not run.
@@ -63,7 +99,9 @@ impl ClientManager {
         if current.is_some() {
             return Err(ClientManagerError::AlreadyRunning);
         }
+        let status = status_for_client(&client);
         *current = Some(client);
+        self.set_status(status);
         Ok(())
     }
 
@@ -73,6 +111,7 @@ impl ClientManager {
         if let Some(client) = client {
             client.shutdown(drain).await;
         }
+        self.set_status(ClientStatus::Stopped);
     }
 
     /// Replace the active node while keeping outer proxy listeners alive.
@@ -82,6 +121,7 @@ impl ClientManager {
         drain: Duration,
     ) -> Result<(), ClientManagerError> {
         let next = MirageClient::new(&config)?;
+        let status = status_for_client(&next);
         let previous = {
             let mut current = self.current.write().await;
             current.replace(next)
@@ -89,25 +129,42 @@ impl ClientManager {
         if let Some(previous) = previous {
             previous.shutdown(drain).await;
         }
+        self.set_status(status);
         Ok(())
     }
 
     /// Return the current status without opening a network connection.
-    pub async fn status(&self) -> ClientStatus {
-        self.current
-            .read()
-            .await
-            .as_ref()
-            .map_or(ClientStatus::Stopped, |client| ClientStatus::Running {
-                server_address: client.server_address().to_owned(),
-                server_name: client.server_name().to_owned(),
-            })
+    pub fn status(&self) -> ClientStatus {
+        self.status_tx.borrow().clone()
+    }
+
+    /// Subscribe to status changes.
+    pub fn subscribe_status(&self) -> watch::Receiver<ClientStatus> {
+        self.status_tx.subscribe()
     }
 
     /// Warm up the currently active node.
     pub async fn warmup_current(&self) -> Result<(), ClientManagerError> {
-        self.current_client().await?.warmup().await?;
-        Ok(())
+        let client = self.current_client().await?;
+        self.set_status(ClientStatus::Connecting {
+            server_address: client.server_address().to_owned(),
+            server_name: client.server_name().to_owned(),
+        });
+        match client.warmup().await {
+            Ok(()) => {
+                self.set_status(status_for_client(&client));
+                Ok(())
+            }
+            Err(err) => {
+                self.set_status(ClientStatus::Failed {
+                    server_address: client.server_address().to_owned(),
+                    server_name: client.server_name().to_owned(),
+                    kind: err.kind(),
+                    message: err.to_string(),
+                });
+                Err(err.into())
+            }
+        }
     }
 
     /// Open a tunneled stream through the currently active node.
@@ -132,6 +189,23 @@ impl ClientManager {
             .clone()
             .ok_or(ClientManagerError::NoActiveNode)
     }
+
+    fn set_status(&self, status: ClientStatus) {
+        self.status_tx.send_replace(status);
+    }
+}
+
+impl Default for ClientManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn status_for_client(client: &MirageClient) -> ClientStatus {
+    ClientStatus::Running {
+        server_address: client.server_address().to_owned(),
+        server_name: client.server_name().to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn reports_stopped_by_default() {
         let manager = ClientManager::new();
-        assert_eq!(manager.status().await, ClientStatus::Stopped);
+        assert_eq!(manager.status(), ClientStatus::Stopped);
     }
 
     #[tokio::test]
@@ -167,7 +241,7 @@ mod tests {
             .expect("valid lazy node");
 
         assert_eq!(
-            manager.status().await,
+            manager.status(),
             ClientStatus::Running {
                 server_address: "example.com:443".to_owned(),
                 server_name: "example.com".to_owned(),
@@ -184,7 +258,7 @@ mod tests {
             .expect("valid lazy node");
         manager.stop(Duration::ZERO).await;
 
-        assert_eq!(manager.status().await, ClientStatus::Stopped);
+        assert_eq!(manager.status(), ClientStatus::Stopped);
     }
 
     #[tokio::test]
@@ -209,5 +283,17 @@ mod tests {
             Err(err) => panic!("unexpected error: {err}"),
             Ok(_) => panic!("open should fail without an active node"),
         }
+    }
+
+    #[tokio::test]
+    async fn publishes_status_changes() {
+        let manager = ClientManager::new();
+        let receiver = manager.subscribe_status();
+        manager
+            .start(client_config("example.com:443"))
+            .await
+            .expect("node starts");
+
+        assert_eq!(*receiver.borrow(), manager.status());
     }
 }
