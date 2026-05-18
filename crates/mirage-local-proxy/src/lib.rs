@@ -1,19 +1,30 @@
 //! Local proxy listeners for the Mirage client SDK.
+//!
+//! Two listeners share a single `ClientManager`:
+//! - **SOCKS5** (RFC 1928): supports `CONNECT` and `UDP ASSOCIATE`.
+//! - **HTTP CONNECT**: plain TCP tunneling for browsers / CLI tools.
+//!
+//! Both listeners translate Mirage tunnel rejections (`Open::Rejected`) into
+//! their protocol's native error code so callers see real failures instead of
+//! a silently dropped TCP socket.
 
 mod http_proxy;
 mod relay;
 mod socks5;
+mod socks5_udp;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use mirage_client_core::ClientManager;
+use mirage_client_core::{ClientManager, Open};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+
+use crate::socks5::Request;
 
 const LOCAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PROXY_DRAIN: Duration = Duration::from_secs(5);
@@ -188,12 +199,27 @@ async fn run_http_proxy(
 }
 
 async fn handle_socks5(mut sock: TcpStream, manager: Arc<ClientManager>) -> Result<()> {
-    let target = tokio::time::timeout(LOCAL_HANDSHAKE_TIMEOUT, socks5::handshake(&mut sock))
+    let request = tokio::time::timeout(LOCAL_HANDSHAKE_TIMEOUT, socks5::handshake(&mut sock))
         .await
         .context("SOCKS5 handshake timeout")??;
-    let stream = manager.open(&target).await?;
-    socks5::reply_success(&mut sock).await?;
-    relay::run(sock, stream).await;
+    match request {
+        Request::Connect(target) => match manager.open(&target).await {
+            Ok(Open::Connected(stream)) => {
+                socks5::reply_success(&mut sock).await?;
+                relay::run(sock, stream).await;
+            }
+            Ok(Open::Rejected(status)) => {
+                tracing::debug!("tunnel rejected {target}: status {status}");
+                socks5::reply_error(&mut sock, socks5::rep_from_http_status(status)).await?;
+            }
+            Err(err) => {
+                tracing::debug!("tunnel transport error to {target}: {err:#}");
+                socks5::reply_error(&mut sock, socks5::REP_GENERAL_FAILURE).await?;
+                return Err(err.into());
+            }
+        },
+        Request::UdpAssociate => socks5_udp::run(sock, manager).await?,
+    }
     Ok(())
 }
 
@@ -201,10 +227,23 @@ async fn handle_http(mut sock: TcpStream, manager: Arc<ClientManager>) -> Result
     let target = tokio::time::timeout(LOCAL_HANDSHAKE_TIMEOUT, http_proxy::handshake(&mut sock))
         .await
         .context("HTTP proxy handshake timeout")??;
-    let stream = manager.open(&target).await?;
-    http_proxy::reply_success(&mut sock).await?;
-    relay::run(sock, stream).await;
-    Ok(())
+    match manager.open(&target).await {
+        Ok(Open::Connected(stream)) => {
+            http_proxy::reply_success(&mut sock).await?;
+            relay::run(sock, stream).await;
+            Ok(())
+        }
+        Ok(Open::Rejected(status)) => {
+            tracing::debug!("tunnel rejected {target}: status {status}");
+            http_proxy::reply_status(&mut sock, status).await?;
+            Ok(())
+        }
+        Err(err) => {
+            tracing::debug!("tunnel transport error to {target}: {err:#}");
+            http_proxy::reply_status(&mut sock, http::StatusCode::BAD_GATEWAY).await?;
+            Err(err.into())
+        }
+    }
 }
 
 #[cfg(test)]

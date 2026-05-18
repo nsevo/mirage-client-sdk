@@ -48,3 +48,15 @@ pub async fn reply_success(sock: &mut TcpStream) -> Result<()> {
         .await?;
     Ok(())
 }
+
+/// Mirror an upstream rejection status back to the local HTTP proxy client.
+/// Falls back to `502 Bad Gateway`'s reason phrase for codes that lack a
+/// canonical reason string in the `http` crate.
+pub async fn reply_status(sock: &mut TcpStream, status: http::StatusCode) -> Result<()> {
+    let reason = status.canonical_reason().unwrap_or("Bad Gateway");
+    let code = status.as_u16();
+    let line =
+        format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    sock.write_all(line.as_bytes()).await?;
+    Ok(())
+}
