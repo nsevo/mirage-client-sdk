@@ -1,12 +1,13 @@
-use std::net::SocketAddr;
+//! Mirage desktop CLI. Drives the SDK in local-proxy or VPN mode.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use mirage_client_core::{ClientConfig, ClientManager, RemoteConfig, DEFAULT_SHUTDOWN_DRAIN};
+use mirage_client_core::{ClientConfig, ClientManager, Mode, StatusBus, DEFAULT_SHUTDOWN_DRAIN};
 use mirage_local_proxy::{LocalProxy, ProxyConfig};
-use serde::Deserialize;
+use mirage_vpn_core::VpnRuntime;
 use tokio::fs;
 
 #[derive(Debug, Parser)]
@@ -16,29 +17,6 @@ struct Args {
     config: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    local: LocalConfig,
-    server: RemoteConfig,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalConfig {
-    socks5: Option<SocketAddr>,
-    http: Option<SocketAddr>,
-}
-
-impl From<LocalConfig> for ProxyConfig {
-    fn from(value: LocalConfig) -> Self {
-        Self {
-            socks5: value.socks5,
-            http: value.http,
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -46,18 +24,49 @@ async fn main() -> Result<()> {
     let raw = fs::read_to_string(&args.config)
         .await
         .with_context(|| format!("read config {}", args.config.display()))?;
-    let file_config: FileConfig = toml::from_str(&raw).context("parse config")?;
+    let client_config: ClientConfig = toml::from_str(&raw).context("parse config")?;
+    client_config.validate().context("invalid config")?;
 
-    let client_config = ClientConfig {
-        server: file_config.server,
-    };
+    match client_config.mode {
+        Mode::LocalProxy => run_local_proxy(client_config).await,
+        Mode::Vpn => run_vpn(client_config).await,
+    }
+}
+
+async fn run_vpn(client_config: ClientConfig) -> Result<()> {
+    let bus = StatusBus::new();
+    let runtime = VpnRuntime::new(bus.clone());
+
+    let mut status_rx = bus.subscribe();
+    let log_task = tokio::spawn(async move {
+        while let Ok(status) = status_rx.recv().await {
+            tracing::info!(?status, "client status");
+        }
+    });
+
+    runtime
+        .start(client_config)
+        .await
+        .context("vpn runtime start")?;
+    wait_for_shutdown_signal().await?;
+    tracing::info!("shutdown signal received");
+    runtime.stop().await.context("vpn runtime stop")?;
+    runtime.wait_until_stopped().await;
+    drop(runtime);
+    drop(bus);
+    let _ = log_task.await;
+    tracing::info!("vpn runtime stopped");
+    Ok(())
+}
+
+async fn run_local_proxy(client_config: ClientConfig) -> Result<()> {
+    let proxy_config = build_proxy_config(&client_config)?;
+
     let manager = Arc::new(ClientManager::new());
     manager.start(client_config).await?;
-    if let Err(err) = manager.warmup_current().await {
-        tracing::warn!("prewarm failed; first request will retry: {err:#}");
-    }
+    manager.warmup_current().await.context("warmup tunnel")?;
 
-    let proxy = LocalProxy::start(file_config.local.into(), manager.clone()).await?;
+    let proxy = LocalProxy::start(proxy_config, manager.clone()).await?;
     wait_for_shutdown_signal().await?;
     tracing::info!("shutdown signal received");
 
@@ -65,6 +74,17 @@ async fn main() -> Result<()> {
     manager.stop(DEFAULT_SHUTDOWN_DRAIN).await;
     tracing::info!("client stopped");
     Ok(())
+}
+
+fn build_proxy_config(client: &ClientConfig) -> Result<ProxyConfig> {
+    let local = client
+        .local
+        .as_ref()
+        .ok_or_else(|| anyhow!("local-proxy mode requires the [local] section"))?;
+    Ok(ProxyConfig {
+        socks5: local.socks5,
+        http: local.http,
+    })
 }
 
 fn init_tracing() {
