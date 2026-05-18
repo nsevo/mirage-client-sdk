@@ -1,5 +1,9 @@
+use std::net::{IpAddr, Ipv4Addr};
+
 use criterion::{criterion_group, criterion_main, Criterion};
-use mirage_client_core::{make_bearer, ClientConfig, ClientManager, RemoteConfig, Secret};
+use mirage_client_core::{
+    make_bearer, ClientConfig, ClientManager, LocalProxyConfig, Mode, RemoteConfig, Secret,
+};
 
 fn bench_make_bearer(c: &mut Criterion) {
     let secret = Secret::from_bytes(vec![7_u8; 32]).expect("benchmark secret is long enough");
@@ -24,12 +28,19 @@ fn bench_manager_status(c: &mut Criterion) {
 
 fn client_config() -> ClientConfig {
     ClientConfig {
+        mode: Mode::LocalProxy,
         server: RemoteConfig {
             address: "example.com:443".to_owned(),
             server_name: "example.com".to_owned(),
             ca_cert: None,
             secret: Secret::from_bytes(vec![7_u8; 32]).expect("benchmark secret is long enough"),
+            bind_interface: None,
         },
+        local: Some(LocalProxyConfig {
+            socks5: Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 1080).into()),
+            http: None,
+        }),
+        vpn: None,
     }
 }
 

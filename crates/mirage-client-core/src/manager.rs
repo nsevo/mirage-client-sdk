@@ -1,44 +1,16 @@
+//! Active-node lifecycle manager.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{broadcast, RwLock};
 
+use crate::status::{ClientStatus, StatusBus};
 use crate::{
-    ClientConfig, ClientError, ClientErrorKind, H3Stream, MirageClient, DEFAULT_SHUTDOWN_DRAIN,
+    ClientConfig, ClientError, ClientErrorKind, H3Stream, MirageClient, Open, UdpSession,
+    DEFAULT_SHUTDOWN_DRAIN,
 };
-
-/// Current manager state exposed to UI and platform layers.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ClientStatus {
-    /// No node is active.
-    Stopped,
-    /// One node is active and ready for proxy traffic.
-    Running {
-        /// Remote `host:port`.
-        server_address: String,
-        /// SNI and certificate hostname.
-        server_name: String,
-    },
-    /// The selected node is being warmed up.
-    Connecting {
-        /// Remote `host:port`.
-        server_address: String,
-        /// SNI and certificate hostname.
-        server_name: String,
-    },
-    /// The last connection attempt failed.
-    Failed {
-        /// Remote `host:port`.
-        server_address: String,
-        /// SNI and certificate hostname.
-        server_name: String,
-        /// Stable error category.
-        kind: ClientErrorKind,
-        /// Human-readable error text for logs and UI details.
-        message: String,
-    },
-}
 
 /// Result of testing one node through a Mirage HTTP/3 warmup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,39 +51,82 @@ impl ClientManagerError {
 #[derive(Clone)]
 pub struct ClientManager {
     current: Arc<RwLock<Option<MirageClient>>>,
-    status_tx: watch::Sender<ClientStatus>,
+    status: StatusBus,
 }
 
 impl ClientManager {
     /// Create an empty manager with no active node.
     pub fn new() -> Self {
-        let (status_tx, _) = watch::channel(ClientStatus::Stopped);
+        let status = StatusBus::new();
+        status.publish(ClientStatus::Disconnected);
         Self {
             current: Arc::new(RwLock::new(None)),
-            status_tx,
+            status,
         }
     }
 
-    /// Start a node lazily. The first proxy flow will dial if warmup is not run.
+    /// Build a manager publishing status to an externally-owned bus. The
+    /// existing bus state is preserved.
+    pub fn with_status_bus(status: StatusBus) -> Self {
+        Self {
+            current: Arc::new(RwLock::new(None)),
+            status,
+        }
+    }
+
+    /// Start a node lazily. Subsequent proxy traffic dials on demand; if
+    /// callers want an eager handshake, follow this with `warmup_current`.
     pub async fn start(&self, config: ClientConfig) -> Result<(), ClientManagerError> {
+        self.status.publish(ClientStatus::ConfigValidated);
         let client = MirageClient::new(&config)?;
+        self.install(client, true).await
+    }
+
+    /// Start a node around a caller-provided QUIC endpoint. The status bus
+    /// is not advanced past `ConfigValidated`; callers (typically
+    /// `VpnRuntime`) drive `Connecting` → `Connected` themselves via
+    /// `warmup_current`.
+    pub async fn start_with_endpoint(
+        &self,
+        config: ClientConfig,
+        endpoint: quinn::Endpoint,
+    ) -> Result<(), ClientManagerError> {
+        let client = MirageClient::with_endpoint(&config, endpoint)?;
+        self.install(client, false).await
+    }
+
+    async fn install(
+        &self,
+        client: MirageClient,
+        publish_connected: bool,
+    ) -> Result<(), ClientManagerError> {
         let mut current = self.current.write().await;
         if current.is_some() {
             return Err(ClientManagerError::AlreadyRunning);
         }
-        let status = status_for_client(&client);
+        let status = connected_status(&client);
         *current = Some(client);
-        self.set_status(status);
+        if publish_connected {
+            self.status.publish(status);
+        }
         Ok(())
     }
 
-    /// Stop the active node, if any.
+    /// Stop the active node, if any. Publishes `Disconnecting` then
+    /// `Disconnected` on the status bus.
     pub async fn stop(&self, drain: Duration) {
+        self.status.publish(ClientStatus::Disconnecting);
+        self.shutdown_quiet(drain).await;
+        self.status.publish(ClientStatus::Disconnected);
+    }
+
+    /// Stop the active node without touching the status bus. Used by
+    /// `VpnRuntime`, which drives the lifecycle externally.
+    pub async fn shutdown_quiet(&self, drain: Duration) {
         let client = self.current.write().await.take();
         if let Some(client) = client {
             client.shutdown(drain).await;
         }
-        self.set_status(ClientStatus::Stopped);
     }
 
     /// Replace the active node while keeping outer proxy listeners alive.
@@ -121,7 +136,22 @@ impl ClientManager {
         drain: Duration,
     ) -> Result<(), ClientManagerError> {
         let next = MirageClient::new(&config)?;
-        let status = status_for_client(&next);
+        self.swap(next, drain).await
+    }
+
+    /// Replace the active node using a caller-provided QUIC endpoint.
+    pub async fn switch_node_with_endpoint(
+        &self,
+        config: ClientConfig,
+        endpoint: quinn::Endpoint,
+        drain: Duration,
+    ) -> Result<(), ClientManagerError> {
+        let next = MirageClient::with_endpoint(&config, endpoint)?;
+        self.swap(next, drain).await
+    }
+
+    async fn swap(&self, next: MirageClient, drain: Duration) -> Result<(), ClientManagerError> {
+        let status = connected_status(&next);
         let previous = {
             let mut current = self.current.write().await;
             current.replace(next)
@@ -129,47 +159,57 @@ impl ClientManager {
         if let Some(previous) = previous {
             previous.shutdown(drain).await;
         }
-        self.set_status(status);
+        self.status.publish(status);
         Ok(())
     }
 
     /// Return the current status without opening a network connection.
     pub fn status(&self) -> ClientStatus {
-        self.status_tx.borrow().clone()
+        self.status.current()
     }
 
-    /// Subscribe to status changes.
-    pub fn subscribe_status(&self) -> watch::Receiver<ClientStatus> {
-        self.status_tx.subscribe()
+    /// Subscribe to status changes through the broadcast bus.
+    pub fn subscribe_status(&self) -> broadcast::Receiver<ClientStatus> {
+        self.status.subscribe()
+    }
+
+    /// Borrow the underlying status bus.
+    pub fn status_bus(&self) -> &StatusBus {
+        &self.status
     }
 
     /// Warm up the currently active node.
     pub async fn warmup_current(&self) -> Result<(), ClientManagerError> {
         let client = self.current_client().await?;
-        self.set_status(ClientStatus::Connecting {
+        let connecting = ClientStatus::Connecting {
             server_address: client.server_address().to_owned(),
             server_name: client.server_name().to_owned(),
-        });
+        };
+        self.status.publish(connecting);
         match client.warmup().await {
             Ok(()) => {
-                self.set_status(status_for_client(&client));
+                self.status.publish(connected_status(&client));
                 Ok(())
             }
             Err(err) => {
-                self.set_status(ClientStatus::Failed {
-                    server_address: client.server_address().to_owned(),
-                    server_name: client.server_name().to_owned(),
+                let failure = ClientStatus::Failed {
                     kind: err.kind(),
                     message: err.to_string(),
-                });
+                };
+                self.status.publish(failure);
                 Err(err.into())
             }
         }
     }
 
-    /// Open a tunneled stream through the currently active node.
-    pub async fn open(&self, target: &str) -> Result<H3Stream, ClientManagerError> {
+    /// Open a tunneled TCP stream through the currently active node.
+    pub async fn open(&self, target: &str) -> Result<Open<H3Stream>, ClientManagerError> {
         Ok(self.current_client().await?.open(target).await?)
+    }
+
+    /// Open a tunneled UDP session through the currently active node.
+    pub async fn open_udp(&self, target: &str) -> Result<Open<UdpSession>, ClientManagerError> {
+        Ok(self.current_client().await?.open_udp(target).await?)
     }
 
     /// Test a node without making it the active node.
@@ -189,10 +229,6 @@ impl ClientManager {
             .clone()
             .ok_or(ClientManagerError::NoActiveNode)
     }
-
-    fn set_status(&self, status: ClientStatus) {
-        self.status_tx.send_replace(status);
-    }
 }
 
 impl Default for ClientManager {
@@ -201,8 +237,8 @@ impl Default for ClientManager {
     }
 }
 
-fn status_for_client(client: &MirageClient) -> ClientStatus {
-    ClientStatus::Running {
+fn connected_status(client: &MirageClient) -> ClientStatus {
+    ClientStatus::Connected {
         server_address: client.server_address().to_owned(),
         server_name: client.server_name().to_owned(),
     }
@@ -210,30 +246,38 @@ fn status_for_client(client: &MirageClient) -> ClientStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
 
     use super::{ClientManager, ClientManagerError, ClientStatus};
-    use crate::{ClientConfig, RemoteConfig, Secret};
+    use crate::{ClientConfig, LocalProxyConfig, Mode, RemoteConfig, Secret};
 
     fn client_config(address: &str) -> ClientConfig {
         ClientConfig {
+            mode: Mode::LocalProxy,
             server: RemoteConfig {
                 address: address.to_owned(),
                 server_name: "example.com".to_owned(),
                 ca_cert: None,
                 secret: Secret::from_bytes(vec![7_u8; 32]).expect("test secret is long enough"),
+                bind_interface: None,
             },
+            local: Some(LocalProxyConfig {
+                socks5: Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 1080).into()),
+                http: None,
+            }),
+            vpn: None,
         }
     }
 
     #[tokio::test]
-    async fn reports_stopped_by_default() {
+    async fn reports_disconnected_by_default() {
         let manager = ClientManager::new();
-        assert_eq!(manager.status(), ClientStatus::Stopped);
+        assert_eq!(manager.status(), ClientStatus::Disconnected);
     }
 
     #[tokio::test]
-    async fn starts_and_reports_running_node() {
+    async fn starts_and_reports_connected_node() {
         let manager = ClientManager::new();
         manager
             .start(client_config("example.com:443"))
@@ -242,7 +286,7 @@ mod tests {
 
         assert_eq!(
             manager.status(),
-            ClientStatus::Running {
+            ClientStatus::Connected {
                 server_address: "example.com:443".to_owned(),
                 server_name: "example.com".to_owned(),
             }
@@ -258,7 +302,7 @@ mod tests {
             .expect("valid lazy node");
         manager.stop(Duration::ZERO).await;
 
-        assert_eq!(manager.status(), ClientStatus::Stopped);
+        assert_eq!(manager.status(), ClientStatus::Disconnected);
     }
 
     #[tokio::test]
@@ -286,14 +330,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publishes_status_changes() {
+    async fn broadcasts_status_changes() {
         let manager = ClientManager::new();
-        let receiver = manager.subscribe_status();
+        let mut receiver = manager.subscribe_status();
         manager
             .start(client_config("example.com:443"))
             .await
             .expect("node starts");
 
-        assert_eq!(*receiver.borrow(), manager.status());
+        // Two transitions: ConfigValidated, Connected
+        let first = receiver.recv().await.expect("first event");
+        assert_eq!(first, ClientStatus::ConfigValidated);
+        let second = receiver.recv().await.expect("second event");
+        assert!(matches!(second, ClientStatus::Connected { .. }));
     }
 }
